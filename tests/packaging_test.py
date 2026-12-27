@@ -8,24 +8,33 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent.parent
-for asset in (ROOT / "assets").glob("*.svg"):
+for asset in (ROOT / "docs/img").glob("*.svg"):
     tree = ET.parse(asset)
     assert tree.getroot().attrib.get("role") == "img"
     assert tree.find("{http://www.w3.org/2000/svg}title") is not None
     for element in tree.iter():
         assert element.tag.split("}")[-1] not in {"script", "foreignObject", "image"}
 
-# Every authored relative Markdown link resolves, including directory anchors.
+# Every relative link and picture resolves.
 for document in [
-    ROOT / "README.md",
+    ROOT / "readme.md",
     ROOT / "CONTRIBUTING.md",
     ROOT / "SECURITY.md",
     ROOT / "THIRD_PARTY.md",
     *list((ROOT / "docs").glob("*.md")),
 ]:
-    for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", document.read_text()):
+    text = document.read_text()
+    links = re.findall(r"\]\(([^)]+)\)", text) + re.findall(r'(?:src|srcset)="([^"]+)"', text)
+    for target in links:
         if not target.startswith(("http:", "https:", "#")):
             assert (document.parent / target.split("#")[0]).exists(), (document.name, target)
+
+# The charts say what docs/color.md and the firmware say.
+with tempfile.TemporaryDirectory() as temporary:
+    subprocess.run(["python3", str(ROOT / "docs/charts.py"), temporary], check=True)
+    for chart in Path(temporary).glob("*.svg"):
+        drawn = (ROOT / "docs/img" / chart.name).read_text()
+        assert chart.read_text() == drawn, f"{chart.name} is stale: run python3 docs/charts.py"
 
 # Fresh reference config matches actual required defines without shipping usable secrets.
 example = (ROOT / "examples/private_config.h.example").read_text()

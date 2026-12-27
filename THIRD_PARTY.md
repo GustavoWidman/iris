@@ -2,7 +2,7 @@
 
 ## what's included
 
-original iris application, test/tooling code, documentation and SVG artwork are
+original iris application, test/tooling code, documentation and artwork are
 provided under the root [MIT license](LICENSE), with the scoped exceptions below. no vendor SDK source, character
 artwork, brand logos or firmware binaries are included.
 
