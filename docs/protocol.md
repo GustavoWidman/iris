@@ -1,67 +1,45 @@
 # protocol and state
 
-```text
-Matter attributes → desired light state → HSV / XY / CCT conversion
-  → identity-default calibration → BJ_LED frames → BLE write without response
-```
+what iris says to the controller, when it says it, and what it remembers.
 
-## device selection and frames
+## finding the controller
 
-the bridge looks for the exact six-byte advertised name **`BJ_LED`**, then finds
-16-bit characteristic **`0xEE01`** with write-without-response support. an optional
-private `BRIDGE_LED_ADDR` narrows selection. `BJ_LED_M`, `ELK-BLEDOM` and other
-similar controllers are not automatically treated as compatible.
+iris scans for a device whose advertised name is exactly the six bytes `BJ_LED`. similar controllers (`BJ_LED_M`, `ELK-BLEDOM`) speak something close but not the same, so they're skipped. with `BRIDGE_LED_ADDR` set, the address has to match too.
 
-| Operation | Hex frame |
+a scan lasts 15 seconds and starts again a second later for as long as the controller is missing. after a dropped connection it waits 3 seconds, and after a failed one 5.
+
+once connected, it looks for the characteristic `0xEE01` and checks that it accepts writes without a response.
+
+## the frames
+
+| what | bytes |
 | --- | --- |
-| RGB | `69 96 05 02 RR GG BB` |
-| On | `69 96 02 01 01` |
-| Off | `69 96 02 01 00` |
+| color | `69 96 05 02 RR GG BB` |
+| on | `69 96 02 01 01` |
+| off | `69 96 02 01 00` |
 
-frames are defined and host-tested in `main/bj_led_protocol.h`. Some published
-captures use an on variant `69 96 06 01 01`; iris retains the variant observed to
-work on the tested controller. an ordinary `off` request once updated Matter state while the physical LEDs
-stayed lit. do not assume the off frame reliably darkens every device. exact-RGB
-zero was physically confirmed on the tested unit, not a universal power-off fix.
-there is no state feedback, acknowledgment of
-physical output, effects or music implementation. Protocol references are in
-[THIRD_PARTY.md](../THIRD_PARTY.md).
+they live in `main/bj_led_protocol.h`, and a host test checks every byte. some published captures turn the strip on with `69 96 06 01 01`. mine listens to the one above. [THIRD_PARTY.md](../THIRD_PARTY.md) has the people who worked the protocol out first.
 
-## conversion
+the controller never answers. a write without a response only tells iris that its own bluetooth stack took the bytes, so everything iris knows about the strip is what it last said to it.
 
-Matter hue, saturation and level use 0–254 scales. ColorMode selects HSV (`0`),
-XY (`1`) or color temperature (`2`, mired). XY uses the D65 XYZ-to-linear-sRGB
-inverse matrix, clips negative channels, applies the sRGB transfer function,
-normalizes peaks and scales brightness. Regression tests cover sRGB primaries and
-neutral white; these test software math, not the strip's gamut.
+## who writes
 
-Kelvin-to-RGB is an approximation, not a calibrated illuminant. the default
-advertised color-temperature limits (1–65279 mired) are not a measured hardware
-specification. `main/led_calibration.h` provides gain/gamma/channel hooks, **all
-identity by default**. do not guess calibration from a named Home preset. the
-[color investigation](color-investigation.md) separates the fixed XY matrix error
-from still-unresolved nonlinear physical mixed colors.
+one task does all the writing. every 250 ms it compares what home wants with what it last sent, and if they differ it sends the color, waits 80 ms and sends the on frame. off is a single frame.
 
-## writes and persistence
+if a write is refused, it drops the connection, reconnects and sends the current state again. so a strip that comes back into range catches up by itself.
 
-one worker owns BLE writes. it samples desired state every 250 ms, with an 80 ms
-pause between RGB and on frames. State changes can lag or step; separately
-arriving H/S or X/Y attributes may produce intermediate combinations. these are
-possible transient sources, not a proven explanation of physical color mismatch.
+home sends hue and saturation (or x and y) as separate updates. if the task wakes up between the two, the strip shows a color nobody asked for until the next round.
 
-matter desired state is saved in NVS namespace `bj_state`, throttled to roughly
-five seconds. Reconnects reapply saved desired state. A new board has no automatic
-LED write until a state change; a board with saved state may apply it after boot.
-IR/app changes do not update Home, and later bridge writes may overwrite them.
+## what it remembers
 
-## exact-rgb diagnostics
+the light's state is saved to flash, in the nvs namespace `bj_state`, at most once every 5 seconds. after a restart iris reads it back and applies it once the strip is connected. a brand new board has nothing saved, and leaves the strip alone until home says something.
 
-`rgb R G B` bypasses conversion and calibration, queues through the same BLE
-worker and holds a temporary override. `resume` or a real Matter attribute update
-clears it. it is not saved to NVS. A reboot loses the override and can restore
-saved Matter state, which may illuminate the strip.
+matter keeps its own things in the same partition: the pairing and the wi-fi.
 
-the exact-RGB path sends the color frame **then the on frame**, including for
-`rgb 0 0 0`. A zero-RGB test was physically dark on the tested controller, but is
-not a universal power-off guarantee. observe output directly. Never autonomously
-cycle colors or treat a successful BLE call as proof of what was displayed.
+if you change the strip with the ir remote or mohuanled, neither iris nor home finds out. the next change from home wins.
+
+## exact colors
+
+the console's `rgb R G B` skips [the whole color conversion](color.md) and sends those three bytes through the same task. it holds until `resume`, a change from home or a restart, and it's never saved.
+
+it ends with the on frame like any other color. `rgb 0 0 0` did leave my strip dark, but as far as the controller knows it's on and showing black.
