@@ -1,0 +1,43 @@
+name: firmware
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: firmware-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  # espressif/esp-matter:release-v1.5_idf_v5.5.5, amd64
+  IMAGE: espressif/esp-matter@sha256:40a05ed794b5529642b6647d929e9c1fc3cbf9d7b717a46a4d5e4d3190a9b90e
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Pull the SDK image
+        run: |
+          df -h /
+          time docker pull --quiet "$IMAGE"
+          df -h /
+      # The pairing codes are random and thrown away with the runner. The image
+      # built here is never uploaded: a real one contains the owner's secrets.
+      - name: Build with throwaway settings
+        run: |
+          docker run --rm --volume "$PWD:/iris" "$IMAGE" bash -c '
+            set -e
+            cd /iris
+            git config --global --add safe.directory "*"
+            git -C "$ESP_MATTER_PATH" log -1 --format="esp-matter %H" || true
+            git -C "$ESP_MATTER_PATH/connectedhomeip/connectedhomeip" log -1 --format="connectedhomeip %H" || true
+            source tools/env.sh >/dev/null
+            tools/patch-sdk.sh
+            python3 tools/configure.py --no-wifi
+            idf.py set-target esp32s3
+            time idf.py build
+            git diff --stat
+            git diff dependencies.lock
+          '
