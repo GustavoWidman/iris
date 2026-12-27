@@ -88,6 +88,7 @@ python3 tools/configure.py
 
 # once the sdks are installed
 source tools/env.sh
+tools/patch-sdk.sh
 idf.py set-target esp32s3
 idf.py build
 idf.py -p /dev/your-serial-device flash
@@ -103,7 +104,7 @@ the part that takes an evening is installing esp-idf and esp-matter. [docs/setup
 there's a console on the serial port:
 
 ```text
-status            is the strip connected, and how much memory is left
+status            is the strip connected, and did the board restart itself
 on, off, dim      the same as doing it from home
 rgb 120 18 0      send these exact numbers, with no conversion
 resume            go back to what home wants
@@ -115,7 +116,7 @@ opening the port can restart the board. [docs/troubleshooting.md](docs/troublesh
 
 ## sharp edges
 
-- **it sometimes needs a power cycle.** once in a while home shows the light as unavailable, and it stays that way until the board restarts.
+- **it can get stuck as unavailable.** the matter sdk has a bug that does this. iris patches it, but that patch hasn't been proven on a board. if it happens to you, [run the check](docs/troubleshooting.md#home-says-the-light-is-unavailable) before you restart anything.
 - **the first `BJ_LED` it hears wins.** in a building full of the same strip, that might be your neighbor's. [give iris your controller's address](docs/setup.md#3-make-the-private-settings) and it ignores the others.
 - **one bluetooth connection at a time.** while mohuanled is open on somebody's phone, iris can't reach the strip, and the other way around.
 - **away from home you need a hub.** at home the phone talks to iris directly. from outside, or in automations, apple wants [a homepod or an apple tv](https://support.apple.com/en-us/102135) in between.
@@ -133,8 +134,10 @@ opening the port can restart the board. [docs/troubleshooting.md](docs/troublesh
 │   ├── led_calibration.h     # the correction
 │   ├── led_profile_config.h  # the switch for it
 │   ├── console_command.h     # parses the rgb command
+│   ├── self_check.h          # decides when the board has to restart itself
 │   └── pairing_provider.h    # gives matter the pairing code
-├── tools/                    # private settings, pairing codes, serial sessions
+├── tools/                    # private settings, pairing codes, the reachability check
+├── patches/                  # a fix the matter sdk needs
 ├── tests/                    # everything that runs without a board
 ├── docs/                     # setup, protocol, color, troubleshooting
 ├── examples/                 # what the private settings look like
@@ -152,7 +155,7 @@ CXX=clang++ bash tools/test-host.sh   # ci runs both
 
 that covers the color math, the frames, the console and the tools. the correction is checked on all 16,777,216 colors, which takes a few seconds. none of it opens a serial port or needs an sdk.
 
-it doesn't cover the firmware itself. ci doesn't build it, so a change in `app_main.cpp` needs a local build and a real strip. [CONTRIBUTING.md](CONTRIBUTING.md) has what to write down when you try something on hardware.
+ci also builds the firmware with throwaway settings, and uploads nothing. that only proves it compiles, so a change in `app_main.cpp` still needs a real strip. [CONTRIBUTING.md](CONTRIBUTING.md) has what to write down when you try something on hardware.
 
 the controller's protocol was worked out by other people, mostly [8none1/bj_led](https://github.com/8none1/bj_led). [THIRD_PARTY.md](THIRD_PARTY.md) has everybody's licenses.
 
