@@ -1,5 +1,34 @@
 # troubleshooting
 
+## home says the light is unavailable
+
+if you can, don't restart the board yet, because that erases the evidence. on a computer in the same network, run:
+
+```sh
+python3 tools/reach.py
+```
+
+it only asks questions, and it ends by naming the first thing that didn't answer:
+
+- **it can't be found.** the board doesn't announce itself, or your network drops multicast between the two of you.
+- **no ping.** it isn't on the network. look at its power, the wi-fi and the router.
+- **matter is silent.** it's on the network and ignores new connections. a bug in the matter sdk does this: a handshake whose last message can't be sent keeps its slot, and there are four slots. [the patch in `patches/`](setup.md#2-get-the-sdks) fixes that one.
+
+if everything answers, the board is fine from where you're sitting, and the trouble is between it and the phone or the home hub.
+
+run it with `--remember` once while everything works. it stores the board's addresses in `.private/`, so it can still ask the board directly when it can't be found.
+
+the board also checks itself. once a minute it sends its own matter server a message. after five in a row without an answer it saves the reason to flash and restarts. without a network it asks for the wi-fi again after a minute and restarts after ten. if that doesn't help it waits twice as long each time, up to four hours.
+
+a restart brings the light back and explains nothing, so the log says when it happened. `status` on [the console](#the-console) prints it too:
+
+```text
+Health uptime=86400s boot=software wifi_drops=2 last_drop=8 unanswered=0
+Forced restarts=1; last was deaf after 518400s, wifi_drops=11 last_drop=200 min_heap=61440
+```
+
+the second line is only there if the board has restarted itself. `deaf` means matter went silent, `offline` means the network was gone.
+
 ## home works, the strip doesn't
 
 - is the strip powered, and is the board near it?
@@ -34,7 +63,7 @@ the board has a console on its serial port, at 115200 baud. **opening the port c
 
 | command | what it does |
 | --- | --- |
-| `status` | the bluetooth connection, write counts and free memory |
+| `status` | the bluetooth connection, write counts, free memory and the last restart |
 | `on`, `off` | the same as pressing it in home |
 | `dim` | a very dim white |
 | `rgb R G B` | send [an exact color](#sending-exact-colors) |

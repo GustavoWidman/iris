@@ -10,7 +10,7 @@ bash tools/test-host.sh
 
 - a change to the color math, the frames or the console needs a test. those never open a serial port, download an sdk or contain a real credential.
 - the color correction stays off by default. a new profile needs measurements that somebody else can repeat, not a color name.
-- a change in `main/app_main.cpp` needs a local build and a try on a real strip. ci only runs the host tests. say in the pull request what you didn't get to test.
+- a change in `main/app_main.cpp` needs a try on a real strip. ci only proves that it compiles. say in the pull request what you didn't get to test.
 
 ## reporting what a strip does
 

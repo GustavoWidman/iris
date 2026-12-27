@@ -3,8 +3,8 @@
 ## what's included
 
 original iris application, test/tooling code, documentation and artwork are
-provided under the root [MIT license](LICENSE), with the scoped exceptions below. no vendor SDK source, character
-artwork, brand logos or firmware binaries are included.
+provided under the root [MIT license](LICENSE), with the scoped exceptions below. apart from one patch, no vendor SDK source is
+included, and no character artwork, brand logos or firmware binaries.
 
 `sdkconfig.defaults` is based on Espressif ESP-Matter example configuration
 presets. it is conservatively identified as **Apache-2.0**, with the license in
@@ -13,6 +13,10 @@ changes do not replace that upstream license. ESP-Matter's light example initial
 upstream; no exclusive authorship of that initialization is claimed here.
 the dependency lock records
 package resolution, not ownership or a relicensing grant.
+
+`patches/connectedhomeip/exchange-leaks.patch` is a change to connectedhomeip,
+Copyright (c) Project CHIP Authors, under **Apache-2.0**. it backports
+[pull request 74348](https://github.com/project-chip/connectedhomeip/pull/74348).
 
 ## protocol research
 

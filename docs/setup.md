@@ -23,24 +23,24 @@ it needs a c++17 compiler and python 3. it doesn't touch a board, and it tells y
 
 ## 2. get the sdks
 
-iris builds against these commits:
+ci builds iris against these commits:
 
 | sdk | commit |
 | --- | --- |
-| esp-idf v5.5 | `8c750b088c7cd857d079c0eeb495da199b359461` |
-| esp-matter release/v1.5 | `aeefd294b55ad9209da9bcc1757be73c8bad3cf3` |
-| connectedhomeip, inside esp-matter | `9c2a63634e880b92e29b25a49543b70a4baf1572` |
+| esp-idf v5.5.5 | `b774170ff46c393eeb5e495ea37936038d3f4f4f` |
+| esp-matter release/v1.5 | `c2eb7108b8a48d9c7f02c2f40ea69a813e9febb7` |
+| connectedhomeip, inside esp-matter | `2bb86b0e525d33f375f2aa9fabdc21ad4a1238c5` |
 
-install the system packages from the [esp-idf guide](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/get-started/linux-macos-setup.html) and the [esp-matter guide](https://docs.espressif.com/projects/esp-matter/en/latest/esp32/developing.html). then, from the iris checkout:
+install the system packages from the [esp-idf guide](https://docs.espressif.com/projects/esp-idf/en/v5.5.5/esp32s3/get-started/linux-macos-setup.html) and the [esp-matter guide](https://docs.espressif.com/projects/esp-matter/en/latest/esp32/developing.html). then, from the iris checkout:
 
 ```sh
 mkdir -p "$HOME/esp"
-git clone --branch v5.5 --recursive https://github.com/espressif/esp-idf.git "$HOME/esp/esp-idf"
-( cd "$HOME/esp/esp-idf" && git checkout 8c750b088c7cd857d079c0eeb495da199b359461 && git submodule update --init --recursive && ./install.sh esp32s3 )
+git clone --branch v5.5.5 --recursive https://github.com/espressif/esp-idf.git "$HOME/esp/esp-idf"
+( cd "$HOME/esp/esp-idf" && git checkout b774170ff46c393eeb5e495ea37936038d3f4f4f && git submodule update --init --recursive && ./install.sh esp32s3 )
 source "$HOME/esp/esp-idf/export.sh"
 
 git clone --branch release/v1.5 --recursive https://github.com/espressif/esp-matter.git .tools/esp-matter
-( cd .tools/esp-matter && git checkout aeefd294b55ad9209da9bcc1757be73c8bad3cf3 && git submodule update --init --recursive && ./install.sh )
+( cd .tools/esp-matter && git checkout c2eb7108b8a48d9c7f02c2f40ea69a813e9febb7 && git submodule update --init --recursive && ./install.sh )
 ```
 
 then, in every new terminal:
@@ -50,6 +50,14 @@ source tools/env.sh
 ```
 
 it looks for esp-idf in `~/esp/esp-idf` and esp-matter in `.tools/esp-matter`. set `IDF_PATH` and `ESP_MATTER_PATH` before it if yours are somewhere else.
+
+and once, after the first time you source it:
+
+```sh
+tools/patch-sdk.sh
+```
+
+that applies `patches/` to the matter sdk. this version has a bug that can leave the board [unavailable until it restarts](troubleshooting.md#home-says-the-light-is-unavailable), and the patch is the fix from the newer ones. the build stops if it's missing.
 
 ## 3. make the private settings
 
@@ -105,6 +113,6 @@ so before you flash:
 
 1. take a full backup with `esptool.py read_flash` and keep it private.
 2. check that `.private/private_config.h` is the file this board was built with.
-3. if you use the [color correction](color.md#turning-it-on-and-off), check that the build has it on.
+3. if you use the color correction, [check that the build has it on](color.md#turning-it-on-and-off).
 
 the app starts at `0x20000` and has `0x500000` bytes to grow into. `idf.py app-flash` writes only that.
