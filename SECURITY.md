@@ -1,24 +1,18 @@
 # security
 
-iris is experimental local firmware, not a certified or hardened Matter product.
-do not use it for safety-critical lighting. BLE name/address matching is device
-selection, not cryptographic authentication; nearby compatible devices can be
-selected if no private address filter is configured.
+iris is a hobby bridge for lights. don't put anything behind it that matters if it fails or if somebody else controls it.
 
-## keep these private
+anybody in bluetooth range can control the strip. that's how the controller works, with or without iris. in the other direction, iris picks the controller by its name (and its address, if you set one), and both can be faked.
 
-- `.private/`, Wi-Fi credentials, Matter setup passcodes, salts and QR/manual codes
-- Compiled firmware (which embeds bootstrap credentials and setup material)
-- NVS/fabric data and full flash backups
-- Raw serial logs, local command queues and device identifiers
+## what to keep private
 
-the ignore rules reduce accidents; they are not a secret scanner. before
-publishing, review both staged files and history. if something leaks, remove it
-from public history **and rotate/recommission the affected secrets deliberately**;
-deleting a file does not undo disclosure. Backups may preserve older secrets.
+- `.private/`: the wi-fi password and the pairing codes.
+- anything you built. the firmware contains both.
+- flash backups. they also hold the keys of every home the board is paired with.
+- raw serial logs, which can contain network names and device addresses.
 
-do not report vulnerabilities with live keys, raw dumps or unredacted logs in a
-public issue. use GitHub's private vulnerability reporting feature if it is
-enabled for this repository. if unavailable, open only a non-sensitive request
-for a private reporting channel; do not publish exploit details or private data.
-no response SLA or supported production release is promised.
+git ignores all of these, but an ignore rule won't stop you from attaching one to an issue. if something does get out, deleting it isn't enough: change the wi-fi password, make new private settings and pair the board again.
+
+## reporting a problem
+
+use [a private report](https://github.com/GustavoWidman/iris/security/advisories/new) if github offers you the button. if it doesn't, open an issue that asks for a private channel and leave the details out of it.
