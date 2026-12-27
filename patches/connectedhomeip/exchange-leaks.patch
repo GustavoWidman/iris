@@ -1,0 +1,871 @@
+Fix exchange leaks that lead to unreachable devices
+
+Backport of https://github.com/project-chip/connectedhomeip/pull/74348 to the
+v1.5 branch, taken from its v1.6 backport (pull 75043). Source files only; the
+tests stay upstream. Apache-2.0, Copyright (c) Project CHIP Authors.
+
+A handshake whose last message can't be sent keeps its exchange forever. Each
+one pins one of the four unauthenticated sessions, and with all four pinned the
+device answers no new controller until it reboots.
+
+diff --git a/src/app/icd/server/ICDCheckInSender.cpp b/src/app/icd/server/ICDCheckInSender.cpp
+index 0321fb1ad8..5320200545 100644
+--- a/src/app/icd/server/ICDCheckInSender.cpp
++++ b/src/app/icd/server/ICDCheckInSender.cpp
+@@ -19,6 +19,7 @@
+ #include <app/icd/server/ICDConfigurationData.h>
+ #include <app/icd/server/ICDNotifier.h>
+ #include <lib/dnssd/Resolver.h>
++#include <messaging/ExchangeHolder.h>
+ #include <protocols/secure_channel/CheckinMessage.h>
+ #include <system/SystemPacketBuffer.h>
+ 
+@@ -87,7 +88,10 @@ CHIP_ERROR ICDCheckInSender::SendCheckInMsg(const Transport::PeerAddress & addr)
+ 
+     VerifyOrReturnError(exchangeContext != nullptr, CHIP_ERROR_NO_MEMORY);
+ 
+-    return exchangeContext->SendMessage(MsgType::ICD_CheckIn, std::move(buffer), Messaging::SendMessageFlags::kNoAutoRequestAck);
++    Messaging::ExchangeHolder exchangeHolder(*this);
++    exchangeHolder.Grab(exchangeContext);
++
++    return exchangeHolder->SendMessage(MsgType::ICD_CheckIn, std::move(buffer), Messaging::SendMessageFlags::kNoAutoRequestAck);
+ }
+ 
+ CHIP_ERROR ICDCheckInSender::RequestResolve(ICDMonitoringEntry & entry, FabricTable * fabricTable, uint32_t counter)
+diff --git a/src/app/icd/server/ICDCheckInSender.h b/src/app/icd/server/ICDCheckInSender.h
+index ea562666ac..17180bc242 100644
+--- a/src/app/icd/server/ICDCheckInSender.h
++++ b/src/app/icd/server/ICDCheckInSender.h
+@@ -28,7 +28,7 @@ namespace app {
+ /**
+  * @brief ICD Check-In Sender is responsible for resolving the NodeId and sending the check-in message
+  */
+-class ICDCheckInSender : public AddressResolve::NodeListener
++class ICDCheckInSender : public AddressResolve::NodeListener, public Messaging::ExchangeDelegate
+ {
+ public:
+     ICDCheckInSender(Messaging::ExchangeManager * exchangeManager);
+@@ -40,6 +40,14 @@ public:
+     void OnNodeAddressResolved(const PeerId & peerId, const AddressResolve::ResolveResult & result) override;
+     void OnNodeAddressResolutionFailed(const PeerId & peerId, CHIP_ERROR reason) override;
+ 
++    // Messaging::ExchangeDelegate.  A check-in expects no response, so nothing arrives here;
++    // we are a delegate only so SendCheckInMsg()'s ExchangeHolder has one to wrap.
++    CHIP_ERROR OnMessageReceived(Messaging::ExchangeContext *, const PayloadHeader &, System::PacketBufferHandle &&) override
++    {
++        return CHIP_NO_ERROR;
++    }
++    void OnResponseTimeout(Messaging::ExchangeContext *) override {}
++
+     bool mResolveInProgress = false;
+ 
+ private:
+diff --git a/src/messaging/ExchangeHolder.h b/src/messaging/ExchangeHolder.h
+index 50a90f42b9..13fa1a0347 100644
+--- a/src/messaging/ExchangeHolder.h
++++ b/src/messaging/ExchangeHolder.h
+@@ -189,6 +189,18 @@ private:
+ 
+     ExchangeMessageDispatch & GetMessageDispatch() override { return mpExchangeDelegate.GetMessageDispatch(); }
+ 
++#if INET_CONFIG_ENABLE_TCP_ENDPOINT
++    void HandleConnectionAttemptComplete(const Transport::ActiveTCPConnectionHandle & conn, CHIP_ERROR conErr) override
++    {
++        mpExchangeDelegate.HandleConnectionAttemptComplete(conn, conErr);
++    }
++
++    void HandleConnectionClosed(const Transport::ActiveTCPConnectionState & conn, CHIP_ERROR conErr) override
++    {
++        mpExchangeDelegate.HandleConnectionClosed(conn, conErr);
++    }
++#endif // INET_CONFIG_ENABLE_TCP_ENDPOINT
++
+     ExchangeDelegate & mpExchangeDelegate;
+     ExchangeContext * mpExchangeCtx = nullptr;
+ };
+diff --git a/src/protocols/secure_channel/CASESession.cpp b/src/protocols/secure_channel/CASESession.cpp
+index ab343e92a4..73a08b0fde 100644
+--- a/src/protocols/secure_channel/CASESession.cpp
++++ b/src/protocols/secure_channel/CASESession.cpp
+@@ -501,14 +501,16 @@ CHIP_ERROR CASESession::EstablishSession(SessionManager & sessionManager, Fabric
+ 
+     // Return early on error here, as we have not initialized any state yet
+     VerifyOrReturnErrorWithMetric(kMetricDeviceCASESession, exchangeCtxt != nullptr, CHIP_ERROR_INVALID_ARGUMENT);
+-    VerifyOrReturnErrorWithMetric(kMetricDeviceCASESession, fabricTable != nullptr, CHIP_ERROR_INVALID_ARGUMENT);
++    VerifyOrReturnErrorWithMetric(kMetricDeviceCASESession, fabricTable != nullptr, CHIP_ERROR_INVALID_ARGUMENT,
++                                  exchangeCtxt->Close());
+ 
+     // Use FabricTable directly to avoid situation of dangling index from stale FabricInfo
+     // until we factor-out any FabricInfo direct usage.
+     VerifyOrReturnErrorWithMetric(kMetricDeviceCASESession, peerScopedNodeId.GetFabricIndex() != kUndefinedFabricIndex,
+-                                  CHIP_ERROR_INVALID_ARGUMENT);
++                                  CHIP_ERROR_INVALID_ARGUMENT, exchangeCtxt->Close());
+     const auto * fabricInfo = fabricTable->FindFabricWithIndex(peerScopedNodeId.GetFabricIndex());
+-    VerifyOrReturnErrorWithMetric(kMetricDeviceCASESession, fabricInfo != nullptr, CHIP_ERROR_INVALID_ARGUMENT);
++    VerifyOrReturnErrorWithMetric(kMetricDeviceCASESession, fabricInfo != nullptr, CHIP_ERROR_INVALID_ARGUMENT,
++                                  exchangeCtxt->Close());
+ 
+     err = Init(sessionManager, policy, delegate, peerScopedNodeId);
+ 
+@@ -516,9 +518,9 @@ CHIP_ERROR CASESession::EstablishSession(SessionManager & sessionManager, Fabric
+ 
+     // We are setting the exchange context specifically before checking for error.
+     // This is to make sure the exchange will get closed if Init() returned an error.
+-    mExchangeCtxt.Emplace(*exchangeCtxt);
++    AdoptExchange(*exchangeCtxt);
+ 
+-    Transport::PeerAddress peerAddress = mExchangeCtxt.Value()->GetSessionHandle()->AsUnauthenticatedSession()->GetPeerAddress();
++    Transport::PeerAddress peerAddress = mExchangeCtxt->GetSessionHandle()->AsUnauthenticatedSession()->GetPeerAddress();
+ 
+     // From here onwards, let's go to exit on error, as some state might have already
+     // been initialized
+@@ -537,7 +539,7 @@ CHIP_ERROR CASESession::EstablishSession(SessionManager & sessionManager, Fabric
+     mSessionResumptionStorage = sessionResumptionStorage;
+     mLocalMRPConfig           = MakeOptional(mrpLocalConfig.ValueOr(GetDefaultMRPConfig()));
+ 
+-    ReturnErrorOnFailure(mExchangeCtxt.Value()->UseSuggestedResponseTimeout(kExpectedSigma1ProcessingTime));
++    SuccessOrExit(err = mExchangeCtxt->UseSuggestedResponseTimeout(kExpectedSigma1ProcessingTime));
+     mPeerNodeId  = peerScopedNodeId.GetNodeId();
+     mLocalNodeId = fabricInfo->GetNodeId();
+ 
+@@ -574,15 +576,11 @@ void CASESession::OnResponseTimeout(ExchangeContext * ec)
+ {
+     MATTER_TRACE_SCOPE("OnResponseTimeout", "CASESession");
+     VerifyOrReturn(ec != nullptr, ChipLogError(SecureChannel, "CASESession::OnResponseTimeout was called by null exchange"));
+-    VerifyOrReturn(mExchangeCtxt.HasValue() && (&mExchangeCtxt.Value().Get() == ec),
+-                   ChipLogError(SecureChannel, "CASESession::OnResponseTimeout exchange doesn't match"));
++    VerifyOrReturn(mExchangeCtxt.Get() == ec, ChipLogError(SecureChannel, "CASESession::OnResponseTimeout exchange doesn't match"));
+     ChipLogError(SecureChannel,
+                  "CASESession timed out while waiting for a response from peer " ChipLogFormatScopedNodeId ". Current state was %u",
+                  ChipLogValueScopedNodeId(GetPeer()), to_underlying(mState));
+     MATTER_TRACE_COUNTER("CASETimeout");
+-    // Discard the exchange so that Clear() doesn't try aborting it.  The
+-    // exchange will handle that.
+-    DiscardExchange();
+     AbortPendingEstablish(CHIP_ERROR_TIMEOUT);
+ }
+ 
+@@ -685,7 +683,7 @@ void CASESession::HandleConnectionAttemptComplete(const Transport::ActiveTCPConn
+     conn->mPeerAddr.ToString(peerAddrBuf);
+ 
+     auto connectionCleanup = ScopeExit([&, this]() {
+-        mExchangeCtxt.Value()->GetSessionHandle()->AsUnauthenticatedSession()->ReleaseTCPConnection();
++        mExchangeCtxt->GetSessionHandle()->AsUnauthenticatedSession()->ReleaseTCPConnection();
+         mSecureSessionHolder.Get().Value()->AsSecureSession()->ReleaseTCPConnection();
+         AbortPendingEstablish(err);
+     });
+@@ -697,7 +695,7 @@ void CASESession::HandleConnectionAttemptComplete(const Transport::ActiveTCPConn
+ 
+     // Associate the connection with the current unauthenticated session for the
+     // CASE exchange.
+-    mExchangeCtxt.Value()->GetSessionHandle()->AsUnauthenticatedSession()->SetTCPConnection(conn);
++    mExchangeCtxt->GetSessionHandle()->AsUnauthenticatedSession()->SetTCPConnection(conn);
+ 
+     // Associate the connection with the current secure session that is being
+     // set up.
+@@ -800,8 +798,8 @@ CHIP_ERROR CASESession::SendSigma1()
+     ReturnErrorOnFailure(mCommissioningHash.AddData(ByteSpan{ msgR1->Start(), msgR1->DataLength() }));
+ 
+     // Call delegate to send the msg to peer
+-    ReturnErrorOnFailure(mExchangeCtxt.Value()->SendMessage(Protocols::SecureChannel::MsgType::CASE_Sigma1, std::move(msgR1),
+-                                                            SendFlags(SendMessageFlags::kExpectResponse)));
++    ReturnErrorOnFailure(mExchangeCtxt->SendMessage(Protocols::SecureChannel::MsgType::CASE_Sigma1, std::move(msgR1),
++                                                    SendFlags(SendMessageFlags::kExpectResponse)));
+ 
+     if (encodeSigma1Inputs.sessionResumptionRequested)
+     {
+@@ -934,12 +932,12 @@ CHIP_ERROR CASESession::HandleSigma1_and_SendSigma2(System::PacketBufferHandle &
+ exit:
+     if (err == CHIP_ERROR_KEY_NOT_FOUND)
+     {
+-        SendStatusReport(mExchangeCtxt, kProtocolCodeNoSharedRoot);
++        RETURN_SAFELY_IGNORED SendStatusReport(mExchangeCtxt, kProtocolCodeNoSharedRoot);
+         mState = State::kInitialized;
+     }
+     else if (err != CHIP_NO_ERROR)
+     {
+-        SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
++        RETURN_SAFELY_IGNORED SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
+         mState = State::kInitialized;
+     }
+     return err;
+@@ -1049,8 +1047,7 @@ CASESession::NextStep CASESession::HandleSigma1(System::PacketBufferHandle && ms
+     if (parsedSigma1.initiatorSessionParamStructPresent)
+     {
+         SetRemoteSessionParameters(parsedSigma1.initiatorSessionParams);
+-        mExchangeCtxt.Value()->GetSessionHandle()->AsUnauthenticatedSession()->SetRemoteSessionParameters(
+-            GetRemoteSessionParameters());
++        mExchangeCtxt->GetSessionHandle()->AsUnauthenticatedSession()->SetRemoteSessionParameters(GetRemoteSessionParameters());
+     }
+ 
+     if (parsedSigma1.sessionResumptionRequested &&
+@@ -1156,8 +1153,8 @@ CHIP_ERROR CASESession::SendSigma2Resume(System::PacketBufferHandle && msgR2Resu
+ {
+ 
+     // Call delegate to send the msg to peer
+-    ReturnErrorOnFailure(mExchangeCtxt.Value()->SendMessage(Protocols::SecureChannel::MsgType::CASE_Sigma2Resume,
+-                                                            std::move(msgR2Resume), SendFlags(SendMessageFlags::kExpectResponse)));
++    ReturnErrorOnFailure(mExchangeCtxt->SendMessage(Protocols::SecureChannel::MsgType::CASE_Sigma2Resume, std::move(msgR2Resume),
++                                                    SendFlags(SendMessageFlags::kExpectResponse)));
+ 
+     mState = State::kSentSigma2Resume;
+ 
+@@ -1341,8 +1338,8 @@ CHIP_ERROR CASESession::SendSigma2(System::PacketBufferHandle && msgR2)
+     ReturnErrorOnFailure(mCommissioningHash.AddData(ByteSpan{ msgR2->Start(), msgR2->DataLength() }));
+ 
+     // Call delegate to send the msg to peer
+-    ReturnErrorOnFailure(mExchangeCtxt.Value()->SendMessage(Protocols::SecureChannel::MsgType::CASE_Sigma2, std::move(msgR2),
+-                                                            SendFlags(SendMessageFlags::kExpectResponse)));
++    ReturnErrorOnFailure(mExchangeCtxt->SendMessage(Protocols::SecureChannel::MsgType::CASE_Sigma2, std::move(msgR2),
++                                                    SendFlags(SendMessageFlags::kExpectResponse)));
+ 
+     mState = State::kSentSigma2;
+ 
+@@ -1373,14 +1370,20 @@ CHIP_ERROR CASESession::HandleSigma2Resume(System::PacketBufferHandle && msg)
+     if (parsedSigma2Resume.responderSessionParamStructPresent)
+     {
+         SetRemoteSessionParameters(parsedSigma2Resume.responderSessionParams);
+-        mExchangeCtxt.Value()->GetSessionHandle()->AsUnauthenticatedSession()->SetRemoteSessionParameters(
+-            GetRemoteSessionParameters());
++        mExchangeCtxt->GetSessionHandle()->AsUnauthenticatedSession()->SetRemoteSessionParameters(GetRemoteSessionParameters());
+     }
+ 
+     ChipLogDetail(SecureChannel, "Peer " ChipLogFormatScopedNodeId " assigned session ID %d", ChipLogValueScopedNodeId(GetPeer()),
+                   parsedSigma2Resume.responderSessionId);
+     SetPeerSessionId(parsedSigma2Resume.responderSessionId);
+ 
++    MATTER_LOG_METRIC(kMetricDeviceCASESessionSigmaFinished);
++    // This StatusReport is part of the CASE protocol, so failure to send it
++    // means the handshake fails (other side will not activate the CASE
++    // session). That's why the return value is not ignored, unlike the various
++    // error status reports, which are best-effort.
++    SuccessOrExit(err = SendStatusReport(mExchangeCtxt, kProtocolCodeSuccess));
++
+     if (mSessionResumptionStorage != nullptr)
+     {
+         CHIP_ERROR err2 = mSessionResumptionStorage->Save(
+@@ -1390,16 +1393,13 @@ CHIP_ERROR CASESession::HandleSigma2Resume(System::PacketBufferHandle && msg)
+             ChipLogError(SecureChannel, "Unable to save session resumption state: %" CHIP_ERROR_FORMAT, err2.Format());
+     }
+ 
+-    MATTER_LOG_METRIC(kMetricDeviceCASESessionSigmaFinished);
+-    SendStatusReport(mExchangeCtxt, kProtocolCodeSuccess);
+-
+     mState = State::kFinishedViaResume;
+     Finish();
+ 
+ exit:
+     if (err != CHIP_NO_ERROR)
+     {
+-        SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
++        RETURN_SAFELY_IGNORED SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
+     }
+     return err;
+ }
+@@ -1461,7 +1461,7 @@ CHIP_ERROR CASESession::HandleSigma2_and_SendSigma3(System::PacketBufferHandle &
+ exit:
+     if (CHIP_NO_ERROR != err)
+     {
+-        SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
++        RETURN_SAFELY_IGNORED SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
+         mState = State::kInitialized;
+     }
+     return err;
+@@ -1571,8 +1571,7 @@ CHIP_ERROR CASESession::HandleSigma2(System::PacketBufferHandle && msg)
+     if (parsedSigma2.responderSessionParamStructPresent)
+     {
+         SetRemoteSessionParameters(parsedSigma2.responderSessionParams);
+-        mExchangeCtxt.Value()->GetSessionHandle()->AsUnauthenticatedSession()->SetRemoteSessionParameters(
+-            GetRemoteSessionParameters());
++        mExchangeCtxt->GetSessionHandle()->AsUnauthenticatedSession()->SetRemoteSessionParameters(GetRemoteSessionParameters());
+     }
+ 
+     return CHIP_NO_ERROR;
+@@ -1755,7 +1754,7 @@ CHIP_ERROR CASESession::SendSigma3a()
+         {
+             ReturnErrorOnFailure(helper->ScheduleWork());
+             mSendSigma3Helper = helper;
+-            mExchangeCtxt.Value()->WillSendMessage();
++            mExchangeCtxt->WillSendMessage();
+             mState = State::kSendSigma3Pending;
+         }
+         else
+@@ -1876,8 +1875,8 @@ CHIP_ERROR CASESession::SendSigma3c(SendSigma3Data & data, CHIP_ERROR status)
+     SuccessOrExit(err);
+ 
+     // Call delegate to send the Msg3 to peer
+-    err = mExchangeCtxt.Value()->SendMessage(Protocols::SecureChannel::MsgType::CASE_Sigma3, std::move(msg_R3),
+-                                             SendFlags(SendMessageFlags::kExpectResponse));
++    err = mExchangeCtxt->SendMessage(Protocols::SecureChannel::MsgType::CASE_Sigma3, std::move(msg_R3),
++                                     SendFlags(SendMessageFlags::kExpectResponse));
+     SuccessOrExit(err);
+ 
+     ChipLogProgress(SecureChannel, "Sent Sigma3 msg");
+@@ -1897,8 +1896,7 @@ exit:
+     // abort pending establish (normally occurs in OnMessageReceived).
+     if (data.keystore != nullptr && err != CHIP_NO_ERROR)
+     {
+-        SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
+-        DiscardExchange();
++        RETURN_SAFELY_IGNORED SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
+         AbortPendingEstablish(err);
+     }
+ 
+@@ -2013,14 +2011,14 @@ CHIP_ERROR CASESession::HandleSigma3a(System::PacketBufferHandle && msg)
+ 
+         SuccessOrExit(err = helper->ScheduleWork());
+         mHandleSigma3Helper = helper;
+-        mExchangeCtxt.Value()->WillSendMessage();
++        mExchangeCtxt->WillSendMessage();
+         mState = State::kHandleSigma3Pending;
+     }
+ 
+ exit:
+     if (err != CHIP_NO_ERROR)
+     {
+-        SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
++        RETURN_SAFELY_IGNORED SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
+     }
+ 
+     return err;
+@@ -2132,6 +2130,9 @@ CHIP_ERROR CASESession::HandleSigma3c(HandleSigma3Data & data, CHIP_ERROR status
+         SuccessOrExit(err = ExtractCATsFromOpCert(data.initiatorNOC, mPeerCATs));
+     }
+ 
++    MATTER_LOG_METRIC(kMetricDeviceCASESessionSigmaFinished);
++    SuccessOrExit(err = SendStatusReport(mExchangeCtxt, kProtocolCodeSuccess));
++
+     if (mSessionResumptionStorage != nullptr)
+     {
+         CHIP_ERROR err2 = mSessionResumptionStorage->Save(GetPeer(), mNewResumptionId, mSharedSecret, mPeerCATs);
+@@ -2141,9 +2142,6 @@ CHIP_ERROR CASESession::HandleSigma3c(HandleSigma3Data & data, CHIP_ERROR status
+         }
+     }
+ 
+-    MATTER_LOG_METRIC(kMetricDeviceCASESessionSigmaFinished);
+-    SendStatusReport(mExchangeCtxt, kProtocolCodeSuccess);
+-
+     mState = State::kFinished;
+     Finish();
+ 
+@@ -2152,10 +2150,9 @@ exit:
+ 
+     if (err != CHIP_NO_ERROR)
+     {
+-        SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
++        RETURN_SAFELY_IGNORED SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
+         // Abort the pending establish, which is normally done by CASESession::OnMessageReceived,
+         // but in the background processing case must be done here.
+-        DiscardExchange();
+         AbortPendingEstablish(err);
+     }
+ 
+@@ -2457,18 +2454,18 @@ CHIP_ERROR CASESession::ValidateReceivedMessage(ExchangeContext * ec, const Payl
+     // mExchangeCtxt can be nullptr if this is the first message (CASE_Sigma1) received by CASESession
+     // via UnsolicitedMessageHandler. The exchange context is allocated by exchange manager and provided
+     // to the handler (CASESession object).
+-    if (mExchangeCtxt.HasValue())
++    if (mExchangeCtxt)
+     {
+-        if (&mExchangeCtxt.Value().Get() != ec)
+-        {
+-            ReturnErrorOnFailure(CHIP_ERROR_INVALID_ARGUMENT);
+-        }
++        VerifyOrReturnError(mExchangeCtxt.Get() == ec, CHIP_ERROR_INVALID_ARGUMENT);
++        // Session details can change with every received message, so make sure to capture them here.
++        // AdoptExchange handles that if we have no exchange yet.
++        CaptureSessionDetails();
+     }
+     else
+     {
+-        mExchangeCtxt.Emplace(*ec);
++        AdoptExchange(*ec);
+     }
+-    ReturnErrorOnFailure(mExchangeCtxt.Value()->UseSuggestedResponseTimeout(kExpectedHighProcessingTime));
++    ReturnErrorOnFailure(mExchangeCtxt->UseSuggestedResponseTimeout(kExpectedHighProcessingTime));
+ 
+     VerifyOrReturnError(!msg.IsNull(), CHIP_ERROR_INVALID_ARGUMENT);
+     return CHIP_NO_ERROR;
+@@ -2493,7 +2490,7 @@ CHIP_ERROR CASESession::OnMessageReceived(ExchangeContext * ec, const PayloadHea
+         //
+         // Should you need to resume the CASESession, you could theoretically pass along the msg to a callback that gets
+         // registered when setting mStopHandshakeAtState.
+-        mExchangeCtxt.Value()->WillSendMessage();
++        mExchangeCtxt->WillSendMessage();
+         return CHIP_NO_ERROR;
+     }
+ #endif // CONFIG_BUILD_FOR_HOST_UNIT_TEST
+@@ -2502,14 +2499,13 @@ CHIP_ERROR CASESession::OnMessageReceived(ExchangeContext * ec, const PayloadHea
+     if ((msgType == Protocols::SecureChannel::MsgType::CASE_Sigma1 || msgType == Protocols::SecureChannel::MsgType::CASE_Sigma2 ||
+          msgType == Protocols::SecureChannel::MsgType::CASE_Sigma2Resume ||
+          msgType == Protocols::SecureChannel::MsgType::CASE_Sigma3) &&
+-        mExchangeCtxt.Value()->GetSessionHandle()->AsUnauthenticatedSession()->GetPeerAddress().GetTransportType() !=
+-            Transport::Type::kTcp)
++        mExchangeCtxt->GetSessionHandle()->AsUnauthenticatedSession()->GetPeerAddress().GetTransportType() != Transport::Type::kTcp)
+     {
+         // TODO: Rename FlushAcks() to something more semantically correct and
+         // call unconditionally for TCP or MRP from here. Inside, the
+         // PeerAddress type could be consulted to selectively flush MRP Acks
+         // when transport is not TCP. Issue #33183
+-        SuccessOrExit(err = mExchangeCtxt.Value()->FlushAcks());
++        SuccessOrExit(err = mExchangeCtxt->FlushAcks());
+     }
+ #endif // CHIP_CONFIG_SLOW_CRYPTO
+ 
+@@ -2608,9 +2604,6 @@ exit:
+     // Call delegate to indicate session establishment failure.
+     if (err != CHIP_NO_ERROR)
+     {
+-        // Discard the exchange so that Clear() doesn't try aborting it.  The
+-        // exchange will handle that.
+-        DiscardExchange();
+         AbortPendingEstablish(err);
+     }
+     return err;
+diff --git a/src/protocols/secure_channel/CASESession.h b/src/protocols/secure_channel/CASESession.h
+index d1b722a8e7..5d66ab8582 100644
+--- a/src/protocols/secure_channel/CASESession.h
++++ b/src/protocols/secure_channel/CASESession.h
+@@ -53,10 +53,7 @@ namespace chip {
+ 
+ // TODO: temporary derive from Messaging::UnsolicitedMessageHandler, actually the CASEServer should be the umh, it will be fixed
+ // when implementing concurrent CASE session.
+-class DLL_EXPORT CASESession : public Messaging::UnsolicitedMessageHandler,
+-                               public Messaging::ExchangeDelegate,
+-                               public FabricTable::Delegate,
+-                               public PairingSession
++class DLL_EXPORT CASESession : public Messaging::UnsolicitedMessageHandler, public FabricTable::Delegate, public PairingSession
+ {
+ public:
+     ~CASESession() override;
+diff --git a/src/protocols/secure_channel/PASESession.cpp b/src/protocols/secure_channel/PASESession.cpp
+index 71a30f89c1..d44343da74 100644
+--- a/src/protocols/secure_channel/PASESession.cpp
++++ b/src/protocols/secure_channel/PASESession.cpp
+@@ -264,12 +264,12 @@ CHIP_ERROR PASESession::Pair(SessionManager & sessionManager, uint32_t peerSetUp
+ 
+     mRole = CryptoContext::SessionRole::kInitiator;
+ 
+-    mExchangeCtxt.Emplace(*exchangeCtxt);
++    AdoptExchange(*exchangeCtxt);
+ 
+     // When commissioning starts, the peer is assumed to be active.
+-    mExchangeCtxt.Value()->GetSessionHandle()->AsUnauthenticatedSession()->MarkActiveRx();
++    mExchangeCtxt->GetSessionHandle()->AsUnauthenticatedSession()->MarkActiveRx();
+ 
+-    ReturnErrorOnFailure(mExchangeCtxt.Value()->UseSuggestedResponseTimeout(kExpectedLowProcessingTime));
++    SuccessOrExit(err = mExchangeCtxt->UseSuggestedResponseTimeout(kExpectedLowProcessingTime));
+ 
+     mLocalMRPConfig = MakeOptional(mrpLocalConfig.ValueOr(GetDefaultMRPConfig()));
+ 
+@@ -283,7 +283,7 @@ exit:
+     {
+         // If a failure happens before we have placed the incoming exchange into `mExchangeCtxt`, we need to make
+         // sure to close the exchange to fulfill our API contract.
+-        if (!mExchangeCtxt.HasValue())
++        if (!mExchangeCtxt)
+         {
+             exchangeCtxt->Close();
+         }
+@@ -298,15 +298,11 @@ void PASESession::OnResponseTimeout(ExchangeContext * ec)
+ {
+     MATTER_TRACE_SCOPE("OnResponseTimeout", "PASESession");
+     VerifyOrReturn(ec != nullptr, ChipLogError(SecureChannel, "PASESession::OnResponseTimeout was called by null exchange"));
+-    VerifyOrReturn(!mExchangeCtxt.HasValue() || &mExchangeCtxt.Value().Get() == ec,
+-                   ChipLogError(SecureChannel, "PASESession::OnResponseTimeout exchange doesn't match"));
++    VerifyOrReturn(mExchangeCtxt.Get() == ec, ChipLogError(SecureChannel, "PASESession::OnResponseTimeout exchange doesn't match"));
+     // If we were waiting for something, mNextExpectedMsg had better have a value.
+     ChipLogError(SecureChannel, "PASESession timed out while waiting for a response from the peer. Expected message type was %u",
+                  to_underlying(mNextExpectedMsg.Value()));
+     MATTER_TRACE_COUNTER("PASETimeout");
+-    // Discard the exchange so that Clear() doesn't try closing it.  The
+-    // exchange will handle that.
+-    DiscardExchange();
+     Clear();
+     // Do this last in case the delegate frees us.
+     NotifySessionEstablishmentError(CHIP_ERROR_TIMEOUT);
+@@ -335,8 +331,7 @@ CHIP_ERROR PASESession::ReadSessionParamsIfPresent(const TLV::Tag & expectedSess
+     if (err == CHIP_NO_ERROR && tlvReader.GetTag() == expectedSessionParamsTag)
+     {
+         ReturnErrorOnFailure(DecodeSessionParametersIfPresent(expectedSessionParamsTag, tlvReader, mRemoteSessionParams));
+-        mExchangeCtxt.Value()->GetSessionHandle()->AsUnauthenticatedSession()->SetRemoteSessionParameters(
+-            GetRemoteSessionParameters());
++        mExchangeCtxt->GetSessionHandle()->AsUnauthenticatedSession()->SetRemoteSessionParameters(GetRemoteSessionParameters());
+ 
+         err = tlvReader.Next();
+     }
+@@ -383,8 +378,8 @@ CHIP_ERROR PASESession::SendPBKDFParamRequest()
+     // Update commissioning hash with the pbkdf2 param request that's being sent.
+     ReturnErrorOnFailure(mCommissioningHash.AddData(ByteSpan{ req->Start(), req->DataLength() }));
+ 
+-    ReturnErrorOnFailure(mExchangeCtxt.Value()->SendMessage(MsgType::PBKDFParamRequest, std::move(req),
+-                                                            SendFlags(SendMessageFlags::kExpectResponse)));
++    ReturnErrorOnFailure(
++        mExchangeCtxt->SendMessage(MsgType::PBKDFParamRequest, std::move(req), SendFlags(SendMessageFlags::kExpectResponse)));
+ 
+     mNextExpectedMsg.SetValue(MsgType::PBKDFParamResponse);
+ 
+@@ -458,7 +453,7 @@ exit:
+ 
+     if (err != CHIP_NO_ERROR)
+     {
+-        SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
++        RETURN_SAFELY_IGNORED SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
+     }
+     return err;
+ }
+@@ -514,8 +509,8 @@ CHIP_ERROR PASESession::SendPBKDFParamResponse(ByteSpan initiatorRandom, bool in
+     ReturnErrorOnFailure(mCommissioningHash.AddData(ByteSpan{ resp->Start(), resp->DataLength() }));
+     ReturnErrorOnFailure(SetupSpake2p());
+ 
+-    ReturnErrorOnFailure(mExchangeCtxt.Value()->SendMessage(MsgType::PBKDFParamResponse, std::move(resp),
+-                                                            SendFlags(SendMessageFlags::kExpectResponse)));
++    ReturnErrorOnFailure(
++        mExchangeCtxt->SendMessage(MsgType::PBKDFParamResponse, std::move(resp), SendFlags(SendMessageFlags::kExpectResponse)));
+     ChipLogDetail(SecureChannel, "Sent PBKDF param response");
+ 
+     mNextExpectedMsg.SetValue(MsgType::PASE_Pake1);
+@@ -617,7 +612,7 @@ CHIP_ERROR PASESession::HandlePBKDFParamResponse(System::PacketBufferHandle && m
+ exit:
+     if (err != CHIP_NO_ERROR)
+     {
+-        SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
++        RETURN_SAFELY_IGNORED SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
+     }
+     return err;
+ }
+@@ -645,7 +640,7 @@ CHIP_ERROR PASESession::SendMsg1()
+     ReturnErrorOnFailure(tlvWriter.Finalize(&msg));
+ 
+     ReturnErrorOnFailure(
+-        mExchangeCtxt.Value()->SendMessage(MsgType::PASE_Pake1, std::move(msg), SendFlags(SendMessageFlags::kExpectResponse)));
++        mExchangeCtxt->SendMessage(MsgType::PASE_Pake1, std::move(msg), SendFlags(SendMessageFlags::kExpectResponse)));
+     ChipLogDetail(SecureChannel, "Sent spake2p msg1");
+ 
+     mNextExpectedMsg.SetValue(MsgType::PASE_Pake2);
+@@ -708,8 +703,7 @@ CHIP_ERROR PASESession::HandleMsg1_and_SendMsg2(System::PacketBufferHandle && ms
+         SuccessOrExit(err = tlvWriter.EndContainer(outerContainerType));
+         SuccessOrExit(err = tlvWriter.Finalize(&msg2));
+ 
+-        err =
+-            mExchangeCtxt.Value()->SendMessage(MsgType::PASE_Pake2, std::move(msg2), SendFlags(SendMessageFlags::kExpectResponse));
++        err = mExchangeCtxt->SendMessage(MsgType::PASE_Pake2, std::move(msg2), SendFlags(SendMessageFlags::kExpectResponse));
+         SuccessOrExit(err);
+ 
+         mNextExpectedMsg.SetValue(MsgType::PASE_Pake3);
+@@ -722,7 +716,7 @@ exit:
+ 
+     if (err != CHIP_NO_ERROR)
+     {
+-        SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
++        RETURN_SAFELY_IGNORED SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
+     }
+     return err;
+ }
+@@ -788,8 +782,7 @@ CHIP_ERROR PASESession::HandleMsg2_and_SendMsg3(System::PacketBufferHandle && ms
+         SuccessOrExit(err = tlvWriter.EndContainer(outerContainerType));
+         SuccessOrExit(err = tlvWriter.Finalize(&msg3));
+ 
+-        err =
+-            mExchangeCtxt.Value()->SendMessage(MsgType::PASE_Pake3, std::move(msg3), SendFlags(SendMessageFlags::kExpectResponse));
++        err = mExchangeCtxt->SendMessage(MsgType::PASE_Pake3, std::move(msg3), SendFlags(SendMessageFlags::kExpectResponse));
+         SuccessOrExit(err);
+ 
+         mNextExpectedMsg.SetValue(MsgType::StatusReport);
+@@ -799,7 +792,7 @@ CHIP_ERROR PASESession::HandleMsg2_and_SendMsg3(System::PacketBufferHandle && ms
+ exit:
+     if (err != CHIP_NO_ERROR)
+     {
+-        SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
++        RETURN_SAFELY_IGNORED SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
+     }
+     return err;
+ }
+@@ -837,15 +830,17 @@ CHIP_ERROR PASESession::HandleMsg3(System::PacketBufferHandle && msg)
+ 
+     SuccessOrExit(err = mSpake2p.KeyConfirm(peer_verifier, peer_verifier_len));
+ 
+-    // Send confirmation to peer that we succeeded so they can start using the session.
+-    SendStatusReport(mExchangeCtxt, kProtocolCodeSuccess);
++    // Send confirmation to peer that we succeeded so they can start using the session.  Unlike the
++    // best-effort error status reports, failing to send this one fails the handshake: the peer
++    // will not activate the PASE session without it.
++    SuccessOrExit(err = SendStatusReport(mExchangeCtxt, kProtocolCodeSuccess));
+ 
+     Finish();
+ exit:
+ 
+     if (err != CHIP_NO_ERROR)
+     {
+-        SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
++        RETURN_SAFELY_IGNORED SendStatusReport(mExchangeCtxt, kProtocolCodeInvalidParam);
+     }
+     return err;
+ }
+@@ -882,25 +877,33 @@ CHIP_ERROR PASESession::ValidateReceivedMessage(ExchangeContext * exchange, cons
+     // mExchangeCtxt can be nullptr if this is the first message (PBKDFParamRequest) received by PASESession
+     // via UnsolicitedMessageHandler. The exchange context is allocated by exchange manager and provided
+     // to the handler (PASESession object).
+-    if (mExchangeCtxt.HasValue())
++    if (mExchangeCtxt)
+     {
+-        if (&mExchangeCtxt.Value().Get() != exchange)
+-        {
+-            ReturnErrorOnFailure(CHIP_ERROR_INVALID_ARGUMENT);
+-        }
++        VerifyOrReturnError(mExchangeCtxt.Get() == exchange, CHIP_ERROR_INVALID_ARGUMENT);
++        // Session details can change with every received message, so make sure to capture them here.
++        // AdoptExchange handles that if we have no exchange yet.
++        CaptureSessionDetails();
+     }
+     else
+     {
+-        mExchangeCtxt.Emplace(*exchange);
++        AdoptExchange(*exchange);
+     }
+ 
+-    if (!mExchangeCtxt.Value()->GetSessionHandle()->IsUnauthenticatedSession())
++    if (!mExchangeCtxt->GetSessionHandle()->IsUnauthenticatedSession())
+     {
+         ChipLogError(SecureChannel, "PASESession received PBKDFParamRequest over encrypted session.  Ignoring.");
+         return CHIP_ERROR_INCORRECT_STATE;
+     }
+ 
+-    ReturnErrorOnFailure(mExchangeCtxt.Value()->UseSuggestedResponseTimeout(kExpectedHighProcessingTime));
++#if INET_CONFIG_ENABLE_TCP_ENDPOINT
++    if (mExchangeCtxt->GetSessionHandle()->AsUnauthenticatedSession()->GetPeerAddress().GetTransportType() == Transport::Type::kTcp)
++    {
++        ChipLogError(SecureChannel, "PASESession received a message over TCP.  Ignoring.");
++        return CHIP_ERROR_INCORRECT_STATE;
++    }
++#endif // INET_CONFIG_ENABLE_TCP_ENDPOINT
++
++    ReturnErrorOnFailure(mExchangeCtxt->UseSuggestedResponseTimeout(kExpectedHighProcessingTime));
+ 
+     VerifyOrReturnError(!msg.IsNull(), CHIP_ERROR_INVALID_ARGUMENT);
+     VerifyOrReturnError((mNextExpectedMsg.HasValue() && payloadHeader.HasMessageType(mNextExpectedMsg.Value())) ||
+@@ -929,7 +932,7 @@ CHIP_ERROR PASESession::OnMessageReceived(ExchangeContext * exchange, const Payl
+     if (msgType == MsgType::PBKDFParamRequest || msgType == MsgType::PBKDFParamResponse || msgType == MsgType::PASE_Pake1 ||
+         msgType == MsgType::PASE_Pake2 || msgType == MsgType::PASE_Pake3)
+     {
+-        SuccessOrExit(err = mExchangeCtxt.Value()->FlushAcks());
++        SuccessOrExit(err = mExchangeCtxt->FlushAcks());
+     }
+ #endif // CHIP_CONFIG_SLOW_CRYPTO
+ 
+@@ -970,9 +973,6 @@ exit:
+     // Call delegate to indicate pairing failure
+     if (err != CHIP_NO_ERROR)
+     {
+-        // Discard the exchange so that Clear() doesn't try closing it.  The
+-        // exchange will handle that.
+-        DiscardExchange();
+         Clear();
+         ChipLogError(SecureChannel, "Failed during PASE session setup: %" CHIP_ERROR_FORMAT, err.Format());
+         MATTER_TRACE_COUNTER("PASEFail");
+diff --git a/src/protocols/secure_channel/PASESession.h b/src/protocols/secure_channel/PASESession.h
+index d2db297296..47efa20263 100644
+--- a/src/protocols/secure_channel/PASESession.h
++++ b/src/protocols/secure_channel/PASESession.h
+@@ -52,9 +52,7 @@ extern const char kSpake2pR2ISessionInfo[];
+ 
+ inline constexpr uint16_t kPBKDFParamRandomNumberSize = 32;
+ 
+-class DLL_EXPORT PASESession : public Messaging::UnsolicitedMessageHandler,
+-                               public Messaging::ExchangeDelegate,
+-                               public PairingSession
++class DLL_EXPORT PASESession : public Messaging::UnsolicitedMessageHandler, public PairingSession
+ {
+ public:
+     ~PASESession() override;
+diff --git a/src/protocols/secure_channel/PairingSession.cpp b/src/protocols/secure_channel/PairingSession.cpp
+index cb0b53f327..d91c2eac29 100644
+--- a/src/protocols/secure_channel/PairingSession.cpp
++++ b/src/protocols/secure_channel/PairingSession.cpp
+@@ -61,21 +61,7 @@ CHIP_ERROR PairingSession::ActivateSecureSession(const Transport::PeerAddress &
+ 
+ void PairingSession::Finish()
+ {
+-    Transport::PeerAddress address = mExchangeCtxt.Value()->GetSessionHandle()->AsUnauthenticatedSession()->GetPeerAddress();
+-
+-#if INET_CONFIG_ENABLE_TCP_ENDPOINT
+-    if (address.GetTransportType() == Transport::Type::kTcp)
+-    {
+-        // Fetch the connection for the unauthenticated session used to set up
+-        // the secure session.
+-        auto conn = mExchangeCtxt.Value()->GetSessionHandle()->AsUnauthenticatedSession()->GetTCPConnection();
+-
+-        // Associate the connection with the secure session being activated.
+-        mSecureSessionHolder->AsSecureSession()->SetTCPConnection(conn);
+-    }
+-#endif // INET_CONFIG_ENABLE_TCP_ENDPOINT
+-    // Discard the exchange so that Clear() doesn't try closing it. The exchange will handle that.
+-    DiscardExchange();
++    Transport::PeerAddress address = mPeerAddress;
+ 
+     CHIP_ERROR err = ActivateSecureSession(address);
+     if (err == CHIP_NO_ERROR)
+@@ -104,18 +90,28 @@ void PairingSession::Finish()
+     }
+ }
+ 
+-void PairingSession::DiscardExchange()
++void PairingSession::AdoptExchange(Messaging::ExchangeContext & exchange)
+ {
+-    if (mExchangeCtxt.HasValue())
+-    {
+-        // Make sure the exchange doesn't try to notify us when it closes,
+-        // since we might be dead by then.
+-        mExchangeCtxt.Value()->SetDelegate(nullptr);
++    mExchangeCtxt.Grab(&exchange);
++    CaptureSessionDetails();
++}
+ 
+-        // Null out mExchangeCtxt so that Clear() doesn't try closing it.  The
+-        // exchange will handle that.
+-        mExchangeCtxt.ClearValue();
++void PairingSession::CaptureSessionDetails()
++{
++    VerifyOrReturn(mExchangeCtxt);
++
++    const SessionHandle & session = mExchangeCtxt->GetSessionHandle();
++    VerifyOrReturn(session->IsUnauthenticatedSession());
++
++    Transport::UnauthenticatedSession * unauthenticated = session->AsUnauthenticatedSession();
++    mPeerAddress                                        = unauthenticated->GetPeerAddress();
++
++#if INET_CONFIG_ENABLE_TCP_ENDPOINT
++    if (mPeerAddress.GetTransportType() == Transport::Type::kTcp && mSecureSessionHolder)
++    {
++        mSecureSessionHolder->AsSecureSession()->SetTCPConnection(unauthenticated->GetTCPConnection());
+     }
++#endif // INET_CONFIG_ENABLE_TCP_ENDPOINT
+ }
+ 
+ CHIP_ERROR PairingSession::EncodeSessionParameters(TLV::Tag tag, const ReliableMessageProtocolConfig & mrpLocalConfig,
+@@ -256,18 +252,11 @@ bool PairingSession::IsSessionEstablishmentInProgress()
+ 
+ void PairingSession::Clear()
+ {
+-    // Clear acts like the destructor of PairingSession. If it is called during
+-    // the middle of pairing, that means we should terminate the exchange. For the
+-    // normal path, the exchange should already be discarded before calling Clear.
+-    if (mExchangeCtxt.HasValue())
+-    {
+-        // The only time we reach this is when we are getting destroyed in the
+-        // middle of our handshake. In that case, there is no point in trying to
+-        // do MRP resends of the last message we sent. So, abort the exchange
+-        // instead of just closing it.
+-        mExchangeCtxt.Value()->Abort();
+-        mExchangeCtxt.ClearValue();
+-    }
++    // Clear acts like the destructor of PairingSession. Releasing the holder aborts
++    // the exchange only if it is still waiting on us or on a response; otherwise
++    // the exchange layer finishes closing it.
++    mExchangeCtxt.Release();
++    mPeerAddress = Transport::PeerAddress();
+     mSecureSessionHolder.Release();
+     mPeerSessionId.ClearValue();
+     mSessionManager = nullptr;
+diff --git a/src/protocols/secure_channel/PairingSession.h b/src/protocols/secure_channel/PairingSession.h
+index 6f11c02a9d..acf6808576 100644
+--- a/src/protocols/secure_channel/PairingSession.h
++++ b/src/protocols/secure_channel/PairingSession.h
+@@ -29,6 +29,7 @@
+ #include <lib/core/Optional.h>
+ #include <lib/core/TLV.h>
+ #include <messaging/ExchangeContext.h>
++#include <messaging/ExchangeHolder.h>
+ #include <messaging/SessionParameters.h>
+ #include <protocols/secure_channel/Constants.h>
+ #include <protocols/secure_channel/SessionEstablishmentDelegate.h>
+@@ -40,10 +41,10 @@ namespace chip {
+ 
+ class SessionManager;
+ 
+-class DLL_EXPORT PairingSession : public SessionDelegate
++class DLL_EXPORT PairingSession : public SessionDelegate, public Messaging::ExchangeDelegate
+ {
+ public:
+-    PairingSession() : mSecureSessionHolder(*this) {}
++    PairingSession() : mSecureSessionHolder(*this), mExchangeCtxt(*this) {}
+     virtual ~PairingSession() { Clear(); }
+ 
+     virtual Transport::SecureSession::Type GetSecureSessionType() const = 0;
+@@ -126,7 +127,16 @@ protected:
+ 
+     void Finish();
+ 
+-    void DiscardExchange(); // Clear our reference to our exchange context pointer so that it can close itself at some later time.
++    /**
++     * Take ownership of the exchange we will run this handshake on, capturing everything
++     * Finish() will later need from it, in case the exchange is gone by then.
++     */
++    void AdoptExchange(Messaging::ExchangeContext & exchange);
++
++    /**
++     * Refresh what Finish() will need from the exchange's session.
++     */
++    void CaptureSessionDetails();
+ 
+     void SetPeerSessionId(uint16_t id) { mPeerSessionId.SetValue(id); }
+ 
+@@ -142,31 +152,39 @@ protected:
+         return CHIP_ERROR_INTERNAL;
+     }
+ 
+-    void SendStatusReport(Optional<Messaging::ExchangeHandle> & exchangeCtxt, uint16_t protocolCode)
++    CHIP_ERROR SendStatusReport(const Messaging::ExchangeHolder & exchangeCtxt, uint16_t protocolCode)
+     {
++        // If someone tries to send a status report after the exchange has already gone away,
++        // error out instead of trying to send on a null exchange and crashing.
++        VerifyOrReturnError(exchangeCtxt, CHIP_ERROR_INCORRECT_STATE);
++
+         Protocols::SecureChannel::GeneralStatusCode generalCode = (protocolCode == Protocols::SecureChannel::kProtocolCodeSuccess)
+             ? Protocols::SecureChannel::GeneralStatusCode::kSuccess
+             : Protocols::SecureChannel::GeneralStatusCode::kFailure;
+ 
+         ChipLogDetail(SecureChannel, "Sending status report. Protocol code %d, exchange %d", protocolCode,
+-                      exchangeCtxt.Value()->GetExchangeId());
++                      exchangeCtxt->GetExchangeId());
+ 
+         Protocols::SecureChannel::StatusReport statusReport(generalCode, Protocols::SecureChannel::Id, protocolCode);
+ 
+         auto handle = System::PacketBufferHandle::New(statusReport.Size());
+-        VerifyOrReturn(!handle.IsNull(), ChipLogError(SecureChannel, "Failed to allocate status report message"));
++        VerifyOrReturnError(!handle.IsNull(), CHIP_ERROR_NO_MEMORY,
++                            ChipLogError(SecureChannel, "Failed to allocate status report message"));
+         Encoding::LittleEndian::PacketBufferWriter bbuf(std::move(handle));
+ 
+         statusReport.WriteToBuffer(bbuf);
+ 
+         System::PacketBufferHandle msg = bbuf.Finalize();
+-        VerifyOrReturn(!msg.IsNull(), ChipLogError(SecureChannel, "Failed to allocate status report message"));
++        VerifyOrReturnError(!msg.IsNull(), CHIP_ERROR_NO_MEMORY,
++                            ChipLogError(SecureChannel, "Failed to allocate status report message"));
+ 
+-        CHIP_ERROR err = exchangeCtxt.Value()->SendMessage(Protocols::SecureChannel::MsgType::StatusReport, std::move(msg));
++        CHIP_ERROR err = exchangeCtxt->SendMessage(Protocols::SecureChannel::MsgType::StatusReport, std::move(msg));
+         if (err != CHIP_NO_ERROR)
+         {
+             ChipLogError(SecureChannel, "Failed to send status report message: %" CHIP_ERROR_FORMAT, err.Format());
+         }
++
++        return err;
+     }
+ 
+     CHIP_ERROR HandleStatusReport(System::PacketBufferHandle && msg, bool successExpected)
+@@ -233,9 +251,10 @@ protected:
+     // is intentionally NOT cleared by Clear().  It outlives the session itself
+     // (it is a process-scoped singleton) and is needed by OnSessionReleased()
+     // after Clear() has already nulled mSessionManager.
+-    System::Layer * mSystemLayer                      = nullptr;
+-    Optional<Messaging::ExchangeHandle> mExchangeCtxt = NullOptional;
+-    SessionEstablishmentDelegate * mDelegate          = nullptr;
++    System::Layer * mSystemLayer = nullptr;
++    Messaging::ExchangeHolder mExchangeCtxt;
++    Transport::PeerAddress mPeerAddress;
++    SessionEstablishmentDelegate * mDelegate = nullptr;
+ 
+     // mLocalMRPConfig is our config which is sent to the other end and used by the peer session.
+     // mRemoteSessionParams is received from other end and set to our session.
