@@ -398,6 +398,7 @@ static void log_health() {
              (unsigned long)wifi_drops.load(),
              wifi_drop_reason.load(),
              unanswered_checks.load());
+    ESP_LOGI(TAG, "%s", kFirmwareLedProfile);
     const ForcedRestart &last = last_forced_restart;
     if (last.count)
         ESP_LOGI(
