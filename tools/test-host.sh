@@ -34,7 +34,7 @@ for test in tests/*_test.py; do
     python3 "$test"
     printf 'PASS %s\n' "$(basename "$test" .py)"
 done
-bash -n tools/env.sh tools/test-host.sh
+bash -n tools/env.sh tools/patch-sdk.sh tools/test-host.sh
 python3 tools/configure.py --help >/dev/null
 python3 tools/generate_pairing.py --help >/dev/null
 python3 tools/serial_session.py --help >/dev/null
