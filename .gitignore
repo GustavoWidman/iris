@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 build/
+.ccache/
 .venv/
 .tools/
 sdkconfig
