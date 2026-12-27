@@ -87,6 +87,14 @@ idf.py build
 
 cmake remembers the option between builds. to go back, pass `=OFF` the same way, because leaving it out keeps the old value.
 
+to see which one a build has before you flash it:
+
+```sh
+grep -ao 'iris colors: [a-z ]*' build/bj_led_matter_bridge.bin
+```
+
+it says `relative balance` or `unchanged`, and the board logs the same line when it starts.
+
 to see what it does to a list of colors, no board needed:
 
 ```sh

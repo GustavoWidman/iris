@@ -1,4 +1,5 @@
 #include "../main/led_profile_config.h"
+#include <string_view>
 #include <cassert>
 #include <cmath>
 
@@ -82,8 +83,10 @@ int main() {
 #if IRIS_EXPERIMENTAL_RELATIVE_BALANCE
     assert(firmware.profile == LedColorProfile::ExperimentalRelativeBalance);
     assert(equal(calibrated_rgb({120, 120, 0}, firmware), {120, 18, 0}));
+    assert(std::string_view(kFirmwareLedProfile) == "iris colors: relative balance");
 #else
     assert(firmware.profile == LedColorProfile::Identity);
     assert(equal(calibrated_rgb({120, 120, 0}, firmware), {120, 120, 0}));
+    assert(std::string_view(kFirmwareLedProfile) == "iris colors: unchanged");
 #endif
 }
