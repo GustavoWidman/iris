@@ -1,148 +1,110 @@
 # setup
 
-these instructions target the tested **ESP32-S3 / 16 MB flash** configuration.
-check your module's flash size before proceeding; the partition table reserves a
-5 MB factory application. A 4 MB board cannot use this layout. Other ESP32
-variants, including the original DevKit V1, have not been validated.
+from an empty board to a light in apple home. plan for an evening, most of it spent downloading sdks.
 
-use Bash for the examples. do not flash, open serial or erase a board just to
-run the host tests. on an already commissioned board, read **updates and recovery**
-below first.
+if your board is already paired, skip to [updating a paired board](#updating-a-paired-board) first. a careless flash can cost you the pairing.
 
-## 1. check the hardware-free code
+## what you need
+
+- an **esp32-s3 with 16 MB of flash**. the partition table gives the app 5 MB, so a 4 MB board can't hold it. other esp32 variants are untested.
+- a strip whose controller advertises itself as exactly `BJ_LED`. any bluetooth scanner app on a phone will show you the name.
+- 2.4 GHz wi-fi, usb power, and a mac or linux machine to build on.
+- bash. `tools/env.sh` doesn't work in other shells.
+
+nothing gets wired to the strip. the board only has to be in bluetooth range of the controller.
+
+## 1. run the tests
 
 ```sh
 bash tools/test-host.sh
-# optional, when installed:
-CXX=clang++ bash tools/test-host.sh
 ```
 
-no ESP SDK, Python package, credentials or connected device is required. CI runs
-these same checks with GCC and Clang; it does not build or upload firmware.
+it needs a c++17 compiler and python 3. it doesn't touch a board, and it tells you whether the checkout is healthy before you download anything big.
 
-## 2. install the sdks
+## 2. get the sdks
 
-the development firmware was built with **ESP-IDF v5.5** and **ESP-Matter
-release/v1.5**. the known tested source revisions are:
+iris builds against these commits:
 
-| SDK | Revision |
+| sdk | commit |
 | --- | --- |
-| ESP-IDF v5.5 | `8c750b088c7cd857d079c0eeb495da199b359461` |
-| ESP-Matter release/v1.5 | `aeefd294b55ad9209da9bcc1757be73c8bad3cf3` |
-| connectedhomeip submodule | `9c2a63634e880b92e29b25a49543b70a4baf1572` |
+| esp-idf v5.5 | `8c750b088c7cd857d079c0eeb495da199b359461` |
+| esp-matter release/v1.5 | `aeefd294b55ad9209da9bcc1757be73c8bad3cf3` |
+| connectedhomeip, inside esp-matter | `9c2a63634e880b92e29b25a49543b70a4baf1572` |
 
-`dependencies.lock` records managed components. these revisions come from the
-working development checkout; the public packaging changes have not been rebuilt
-with the embedded SDK. do not assume the newest SDK is source-compatible.
-
-install the host prerequisites in the [ESP-IDF guide](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/get-started/linux-macos-setup.html)
-and [ESP-Matter guide](https://docs.espressif.com/projects/esp-matter/en/latest/esp32/developing.html).
-then, from the iris repository:
+install the system packages from the [esp-idf guide](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/get-started/linux-macos-setup.html) and the [esp-matter guide](https://docs.espressif.com/projects/esp-matter/en/latest/esp32/developing.html). then, from the iris checkout:
 
 ```sh
 mkdir -p "$HOME/esp"
 git clone --branch v5.5 --recursive https://github.com/espressif/esp-idf.git "$HOME/esp/esp-idf"
 ( cd "$HOME/esp/esp-idf" && git checkout 8c750b088c7cd857d079c0eeb495da199b359461 && git submodule update --init --recursive && ./install.sh esp32s3 )
 source "$HOME/esp/esp-idf/export.sh"
-mkdir -p .tools
+
 git clone --branch release/v1.5 --recursive https://github.com/espressif/esp-matter.git .tools/esp-matter
 ( cd .tools/esp-matter && git checkout aeefd294b55ad9209da9bcc1757be73c8bad3cf3 && git submodule update --init --recursive && ./install.sh )
+```
+
+then, in every new terminal:
+
+```sh
 source tools/env.sh
 ```
 
-recursive SDK checkout and installation are large downloads. if already
-installed elsewhere, `tools/env.sh` respects `IDF_PATH` and `ESP_MATTER_PATH`:
+it looks for esp-idf in `~/esp/esp-idf` and esp-matter in `.tools/esp-matter`. set `IDF_PATH` and `ESP_MATTER_PATH` before it if yours are somewhere else.
+
+## 3. make the private settings
 
 ```sh
-export IDF_PATH="$HOME/esp/esp-idf"
-export ESP_MATTER_PATH="$HOME/esp/esp-matter"
-source tools/env.sh
-```
-
-do this in each new terminal. keep SDK trees out of the repository.
-
-## 3. create private settings
-
-```sh
-umask 077
 python3 tools/configure.py
 ```
 
-both bootstrap Wi-Fi fields are prompted without echo. the tool generates a
-unique Matter passcode, 12-bit discriminator and 16-byte salt, then writes
-`.private/private_config.h` as mode `0600`. it refuses to overwrite existing
-settings (including symlinks). no secret is printed or passed on the command line.
-an SSID is limited to 32 UTF-8 bytes, password to 63 bytes.
+it asks for your wi-fi name and password without echoing them, makes up a random setup code, discriminator and salt for this board, and writes all of it to `.private/private_config.h`, readable by you alone. it never overwrites an existing file, because a paired board needs the codes it was paired with.
 
-if you prefer to supply Wi-Fi through the commissioner, use
-`python3 tools/configure.py --no-wifi`. this generates empty bootstrap Wi-Fi
-fields, not a different firmware mode; the initial empty bootstrap attempt can
-fail until the commissioner supplies a network. the actual project was tested
-with bootstrap Wi-Fi; the no-bootstrap onboarding path needs device validation.
+`--no-wifi` leaves the wi-fi out, for a phone to hand over while pairing. i've only ever paired with the wi-fi built in, so consider that path untested.
 
-[examples/private_config.h.example](../examples/private_config.h.example) shows
-all consumed defines but deliberately will not compile. the optional
-`BRIDGE_LED_ADDR` restricts selection when several controllers advertise `BJ_LED`.
-use six bytes in **NimBLE internal order** (reverse of the usual displayed
-address), in the private header only. without it, the first matching named device
-may be selected. neither device address nor BLE name is cryptographic identity.
+if more than one `BJ_LED` is in range, iris takes the first one it hears. to pin it to yours, add its address to the same file, in reverse byte order:
 
-## 4. build locally
+```c
+// for a controller shown as 11:22:33:44:55:66
+#define BRIDGE_LED_ADDR {0x66, 0x55, 0x44, 0x33, 0x22, 0x11}
+```
+
+## 4. build
 
 ```sh
-umask 077
-mkdir -p build && chmod 700 build
 source tools/env.sh
 idf.py set-target esp32s3
 idf.py build
 python3 tools/generate_pairing.py
 ```
 
-onboarding codes go to owner-only `.private/pairing.txt`; view them locally to add
-the accessory, never in a public issue or CI log. the firmware uses development
-VID `0xFFF1` / PID `0x8000`; it is not Matter-certified. Firmware embeds the
-bootstrap Wi-Fi password and onboarding material. do not upload `build/`, release
-binaries, private headers, flash backups or pairing QR codes.
+the last command writes the setup code and the qr text to `.private/pairing.txt`.
 
-## 5. flash a new board and pair
+the build has your wi-fi password and the setup code inside it. don't upload `build/`, and don't share a flash backup.
 
-**Only for a board you deliberately intend to provision.** Set the actual serial
-device path; iris does not choose one automatically.
+## 5. flash and pair
 
 ```sh
-PORT='/dev/your-serial-device' # replace with the actual device
-idf.py -p "$PORT" flash
+idf.py -p /dev/your-serial-device flash
 ```
 
-keep the controller and bridge powered and nearby. close MohuanLED to release
-its BLE connection. In Apple Home, add the Matter accessory using the locally
-generated manual code. the bridge exposes one extended-color light. Matter
-commissioning and BLE central control share the ESP-Matter/NimBLE host.
+close mohuanled on every phone, since the controller takes one bluetooth connection at a time. then add an accessory in apple home and type the code from `.private/pairing.txt`. home will warn you that the accessory isn't certified, and it's right: iris uses matter's test vendor id (`0xFFF1`, product `0x8000`).
 
-after pairing, test one deliberate on/off action and observe the strip. A
-`BLE ready` log or accepted write alone is not end-to-end proof. for diagnostics,
-see [troubleshooting](troubleshooting.md). Opening serial can reset the board.
+turn the light on once and look at the strip.
 
-local Apple Home pairing/control was observed without a HomePod or Apple TV;
-this is a tested setup, not a promise for all iOS versions. Remote access and
-hub-dependent automation requirements still follow Apple's guidance.
+i paired and controlled mine without a homepod or apple tv at home. using it from outside, or in automations, still needs [a home hub](https://support.apple.com/en-us/102135), like any other accessory.
 
-## updates and recovery
+## updating a paired board
 
-on a commissioned device, do **not** run `erase-flash`, `factory-reset`, switch
-partition tables or blindly restore a full image. keep private backups of the
-current flash, application and configuration before making a deliberate update.
-a full-flash restore replaces Wi-Fi, NVS and Matter fabrics; an old backup can
-undo later pairings. SDK migrations may also make older application images
-incompatible with current NVS.
+the pairing lives in the `nvs` partition, next to the wi-fi and the last color. an update that only writes the app keeps all of it. these don't:
 
-the supplied factory app starts at `0x20000` and has size `0x500000`. an app-only
-update can preserve pairing **only if** the image and existing partition/SDK
-layout are compatible. Verify board size, partition table, image size and checksum
-before choosing a write command. no automatic app-only flashing or backup
-restore command is included: copying a board-specific command is not a safe
-recovery plan. save backups locally with restrictive permissions; never publish.
+- `idf.py erase-flash` and the console's `factory-reset` delete the pairing.
+- a different `partitions.csv` moves `nvs`, which amounts to the same thing.
+- restoring an old full backup brings back the old pairings with it.
 
-the console `pair` command opens a 900-second basic commissioning window for
-multi-admin use. `factory-reset` erases Matter setup. neither is required for a
-normal firmware build or host test.
+so before you flash:
+
+1. take a full backup with `esptool.py read_flash` and keep it private.
+2. check that `.private/private_config.h` is the file this board was built with.
+3. if you use the [color correction](color.md#turning-it-on-and-off), check that the build has it on.
+
+the app starts at `0x20000` and has `0x500000` bytes to grow into. `idf.py app-flash` writes only that.
