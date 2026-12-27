@@ -8,7 +8,11 @@
 #include <esp_system.h>
 #include <nvs_flash.h>
 #include <nvs.h>
+#include <esp_attr.h>
+#include <esp_netif.h>
+#include <esp_random.h>
 #include <esp_wifi.h>
+#include <lwip/sockets.h>
 #include <esp_matter.h>
 #include <esp_matter_providers.h>
 #include <platform/CHIPDeviceLayer.h>
@@ -26,6 +30,7 @@ extern "C" {
 #include "console_command.h"
 #include "led_profile_config.h"
 #include "pairing_provider.h"
+#include "self_check.h"
 using namespace esp_matter;
 using namespace chip::app::Clusters;
 static const char *TAG = "BJ_BRIDGE";
@@ -52,6 +57,28 @@ static PairingProvider pairing;
 static uint8_t own_type;
 static std::atomic<int64_t> next_attempt{0};
 static std::atomic<uint32_t> successful_writes{0}, failed_writes{0};
+static std::atomic<uint32_t> wifi_drops{0};
+static std::atomic<uint16_t> wifi_drop_reason{0};
+static std::atomic<unsigned> unanswered_checks{0};
+
+// Written to flash only when the self-check restarts the board, so the reason
+// is still there after somebody pulls the plug.
+struct ForcedRestart {
+    uint32_t count = 0;
+    uint32_t uptime_seconds = 0;
+    uint32_t minimum_heap = 0;
+    uint32_t wifi_drops = 0;
+    uint16_t wifi_drop_reason = 0;
+    self_check::Action cause = self_check::Action::None;
+};
+
+static ForcedRestart last_forced_restart;
+
+// Survives a restart but not a power cycle: how many restarts in a row didn't
+// bring the network back.
+constexpr uint32_t kOfflineRestartsMagic = 0x49524953;
+RTC_NOINIT_ATTR static uint32_t offline_restarts_magic;
+RTC_NOINIT_ATTR static uint32_t offline_restarts;
 
 static bool exact_target(const ble_gap_event *e, const ble_hs_adv_fields &f) {
     if (!f.name || f.name_len != 6 || memcmp(f.name, "BJ_LED", 6))
@@ -342,7 +369,183 @@ static void wifi_boot(intptr_t) {
     ESP_LOGI(TAG, "Initial WiFi config result=%" CHIP_ERROR_FORMAT, err.Format());
 }
 
+static const char *reset_reason() {
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON:
+            return "power on";
+        case ESP_RST_SW:
+            return "software";
+        case ESP_RST_PANIC:
+            return "crash";
+        case ESP_RST_INT_WDT:
+        case ESP_RST_TASK_WDT:
+        case ESP_RST_WDT:
+            return "watchdog";
+        case ESP_RST_BROWNOUT:
+            return "low voltage";
+        case ESP_RST_USB:
+            return "usb";
+        default:
+            return "other";
+    }
+}
+
+static void log_health() {
+    ESP_LOGI(TAG,
+             "Health uptime=%llds boot=%s wifi_drops=%lu last_drop=%u unanswered=%u",
+             (long long)(esp_timer_get_time() / 1000000),
+             reset_reason(),
+             (unsigned long)wifi_drops.load(),
+             wifi_drop_reason.load(),
+             unanswered_checks.load());
+    const ForcedRestart &last = last_forced_restart;
+    if (last.count)
+        ESP_LOGI(
+            TAG,
+            "Forced restarts=%lu; last was %s after %lus, wifi_drops=%lu last_drop=%u min_heap=%lu",
+            (unsigned long)last.count,
+            last.cause == self_check::Action::RestartDeaf ? "deaf" : "offline",
+            (unsigned long)last.uptime_seconds,
+            (unsigned long)last.wifi_drops,
+            last.wifi_drop_reason,
+            (unsigned long)last.minimum_heap);
+}
+
+static void load_forced_restart() {
+    nvs_handle_t n;
+    if (nvs_open("bj_health", NVS_READONLY, &n) != ESP_OK)
+        return;
+    ForcedRestart stored;
+    size_t size = sizeof(stored);
+    if (nvs_get_blob(n, "restart", &stored, &size) == ESP_OK && size == sizeof(stored))
+        last_forced_restart = stored;
+    nvs_close(n);
+}
+
+[[noreturn]] static void forced_restart(self_check::Action cause) {
+    ForcedRestart record;
+    record.count = last_forced_restart.count + 1;
+    record.uptime_seconds = static_cast<uint32_t>(esp_timer_get_time() / 1000000);
+    record.minimum_heap = esp_get_minimum_free_heap_size();
+    record.wifi_drops = wifi_drops;
+    record.wifi_drop_reason = wifi_drop_reason;
+    record.cause = cause;
+    nvs_handle_t n;
+    if (nvs_open("bj_health", NVS_READWRITE, &n) == ESP_OK) {
+        nvs_set_blob(n, "restart", &record, sizeof(record));
+        nvs_commit(n);
+        nvs_close(n);
+    }
+    // The light comes back as it was, even if it changed a moment ago.
+    portENTER_CRITICAL(&state_lock);
+    const Desired d = desired;
+    const bool known = persistent_revision != 0;
+    portEXIT_CRITICAL(&state_lock);
+    if (known)
+        save_desired(d);
+    if (cause == self_check::Action::RestartOffline)
+        ++offline_restarts;
+    ESP_LOGE(TAG,
+             "Restarting: %s",
+             cause == self_check::Action::RestartDeaf
+                 ? "the Matter server stopped answering this board's own messages"
+                 : "the network has been gone for too long");
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_restart();
+}
+
+static bool wifi_configured() {
+    wifi_config_t config = {};
+    return esp_wifi_get_config(WIFI_IF_STA, &config) == ESP_OK && config.sta.ssid[0];
+}
+
+static bool online() {
+    esp_netif_t *station = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!station || !esp_netif_is_netif_up(station))
+        return false;
+    esp_netif_ip_info_t v4 = {};
+    esp_ip6_addr_t v6;
+    return (esp_netif_get_ip_info(station, &v4) == ESP_OK && v4.ip.addr) ||
+           esp_netif_get_ip6_linklocal(station, &v6) == ESP_OK;
+}
+
+// Ask the Matter server over loopback, so the answer doesn't depend on Wi-Fi.
+static bool matter_answers() {
+    const int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0)
+        return false;
+    const timeval patience = {.tv_sec = 2, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
+    sockaddr_in server = {};
+    server.sin_family = AF_INET;
+    server.sin_port = htons(CHIP_PORT);
+    server.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const uint32_t counter = esp_random() & 0x0FFFFFFF;
+    const uint16_t exchange = static_cast<uint16_t>(esp_random());
+    const uint64_t node = (static_cast<uint64_t>(esp_random()) << 32) | esp_random();
+    const auto question = self_check::question(counter, node, exchange);
+    bool answered = false;
+    if (sendto(fd,
+               question.data(),
+               question.size(),
+               0,
+               reinterpret_cast<sockaddr *>(&server),
+               sizeof(server)) == static_cast<int>(question.size())) {
+        uint8_t reply[64];
+        int size;
+        while (!answered && (size = recv(fd, reply, sizeof(reply), 0)) > 0)
+            answered = self_check::acknowledges(reply, size, counter, exchange);
+    }
+    close(fd);
+    return answered;
+}
+
+static void health(void *) {
+    if (offline_restarts_magic != kOfflineRestartsMagic || esp_reset_reason() == ESP_RST_POWERON) {
+        offline_restarts_magic = kOfflineRestartsMagic;
+        offline_restarts = 0;
+    }
+    self_check::Judge judge(offline_restarts);
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(60000));
+        if (!wifi_configured())
+            continue;
+        const bool connected = online();
+        const bool answered = connected && matter_answers();
+        if (connected)
+            offline_restarts = 0;
+        const auto action = judge.step(esp_timer_get_time() / 1000000, connected, answered);
+        unanswered_checks = judge.unanswered();
+        if (connected && !answered)
+            ESP_LOGW(TAG, "Self-check got no answer (%u in a row)", judge.unanswered());
+        switch (action) {
+            case self_check::Action::None:
+                break;
+            case self_check::Action::ReconnectWifi:
+                // The SDK stops trying when esp_wifi_connect() itself fails. This
+                // starts it again, and does nothing while an attempt is running.
+                ESP_LOGW(TAG, "Still offline; asking for a Wi-Fi connection again");
+                chip::DeviceLayer::PlatformMgr().ScheduleWork([](intptr_t) {
+                    using chip::DeviceLayer::ConnectivityManager;
+                    chip::DeviceLayer::ConnectivityMgr().SetWiFiStationMode(
+                        ConnectivityManager::kWiFiStationMode_Enabled);
+                });
+                break;
+            case self_check::Action::RestartOffline:
+            case self_check::Action::RestartDeaf:
+                forced_restart(action);
+        }
+    }
+}
+
 static void events(const chip::DeviceLayer::ChipDeviceEvent *e, intptr_t) {
+    if (e->Type == chip::DeviceLayer::DeviceEventType::kWiFiConnectivityChange &&
+        e->WiFiConnectivityChange.Result == chip::DeviceLayer::kConnectivity_Lost) {
+        ++wifi_drops;
+        wifi_drop_reason = chip::DeviceLayer::NetworkCommissioning::ESPWiFiDriver::GetInstance()
+                               .GetLastDisconnectReason();
+        ESP_LOGW(TAG, "Wi-Fi lost reason=%u", wifi_drop_reason.load());
+    }
     if (e->Type == chip::DeviceLayer::DeviceEventType::kCommissioningComplete)
         ESP_LOGI(TAG, "Matter commissioning complete; BLE retained");
     if (e->Type == chip::DeviceLayer::DeviceEventType::kInterfaceIpAddressChanged)
@@ -402,6 +605,7 @@ static void console(void *) {
                          (unsigned long)successful_writes.load(),
                          (unsigned long)failed_writes.load(),
                          (unsigned long)esp_get_free_heap_size());
+                log_health();
                 continue;
             }
             if (!strcmp(line, "disconnect")) {
@@ -448,6 +652,8 @@ extern "C" void app_main() {
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+    load_forced_restart();
+    log_health();
     nvs_handle_t n;
     if (nvs_open("bj_state", NVS_READONLY, &n) == ESP_OK) {
         size_t size = sizeof(desired);
@@ -483,6 +689,7 @@ extern "C" void app_main() {
     chip::DeviceLayer::PlatformMgr().ScheduleWork(wifi_boot, 0);
     xTaskCreate(worker, "bj_ble", 6144, nullptr, 5, nullptr);
     xTaskCreate(console, "bj_console", 6144, nullptr, 4, nullptr);
+    xTaskCreate(health, "bj_health", 4096, nullptr, 3, nullptr);
     ESP_LOGI(TAG,
              "Bridge started endpoint=%u; no initial LED write unless previous state was saved",
              endpoint_id);
