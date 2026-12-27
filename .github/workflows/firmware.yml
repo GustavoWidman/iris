@@ -41,7 +41,9 @@ jobs:
             python3 tools/configure.py --no-wifi
             idf.py set-target esp32s3
             idf.py build
+            grep --quiet "iris colors: unchanged" build/bj_led_matter_bridge.bin
             idf.py -D IRIS_EXPERIMENTAL_RELATIVE_BALANCE=ON build
+            grep --quiet "iris colors: relative balance" build/bj_led_matter_bridge.bin
             ccache --show-stats
             git diff --exit-code dependencies.lock
           '
